@@ -30,7 +30,7 @@ CANDIDATE_ROLES: Dict[str, Dict[str, object]] = {
 CLIENTS: Dict[str, Dict[str, object]] = {
     "zeon": {
         "name": "Zeon D'Souza",
-        "email": "your_test_email@gmail.com",  # Replace with your real test inbox
+        "email": "skullisop2@gmail.com",  # Replace with your real test inbox
         "phone": "555-010-0000",
         "linkedin": "https://www.linkedin.com/in/your-profile",
         "location": "Dallas, TX",
