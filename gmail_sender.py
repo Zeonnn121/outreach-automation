@@ -1,6 +1,8 @@
 import mimetypes
 import os
 import re
+import client_config
+import db
 import smtplib
 import time
 import unicodedata
@@ -262,10 +264,7 @@ def send_email(
 
     cc_list = _clean_emails(cc_emails)
     bcc_list = _clean_emails(bcc_emails)
-    enforce_send_delay()
 
-    with connect_smtp(sender_email, app_password) as server:
-        server.sendmail(sender_email, all_recipients, msg.as_string())
     msg, message_id = build_mime_message(
         sender_email=sender_email,
         to_email=to_email,
@@ -277,10 +276,130 @@ def send_email(
         extra_headers=extra_headers,
     )
 
-    # BCC addresses are included in the SMTP envelope only, never in message headers
     all_recipients = _clean_emails([to_email, *cc_list, *bcc_list])
+    enforce_send_delay()
 
     with connect_smtp(sender_email, app_password) as server:
         server.sendmail(sender_email, all_recipients, msg.as_string())
 
     return message_id
+def already_contacted(recruiter_email: str, candidate_name: str) -> bool:
+    """Return True if this candidate has already successfully emailed this recruiter."""
+    target_email = recruiter_email.strip().lower()
+    target_candidate = candidate_name.strip().lower()
+
+    for row in db.read_rows(db.HISTORY_FILE):
+        if (
+            row.get("recruiter_email", "").strip().lower() == target_email
+            and row.get("candidate", "").strip().lower() == target_candidate
+            and row.get("email_sent_status", "").strip().lower() == "sent"
+        ):
+            return True
+    return False
+
+
+def send_outreach_for_recruiter(
+    recruiter_row: dict,
+    client_key: str,
+    attachment_path: Optional[Path] = None,
+) -> str:
+    """
+    Send a personalized outreach email to a single recruiter row with de-duplication.
+    Returns one of: 'sent', 'duplicate', 'failed'.
+    """
+    candidate = client_config.CLIENTS[client_key]
+    candidate_name = str(candidate["name"])
+
+    recruiter_email = str(recruiter_row.get("recruiter_email", "")).strip()
+    recruiter_name = str(recruiter_row.get("recruiter_name", "")).strip()
+    role = str(recruiter_row.get("role", "")).strip() or str(
+        client_config.CANDIDATE_ROLES.get(client_key, {}).get("primary_role", "Developer")
+    )
+    post_url = str(recruiter_row.get("post_url", "")).strip()
+    job_description = str(recruiter_row.get("job_description", "")).strip()
+
+    if not recruiter_email:
+        print("[WARN] Skipping row with empty recruiter_email.")
+        return "failed"
+
+    # De-duplication gate
+    if already_contacted(recruiter_email, candidate_name):
+        print(f"[SKIP] Duplicate blocked: {candidate_name} already emailed {recruiter_email}.")
+        return "duplicate"
+
+    # Resolve default resume if none explicitly passed (Task 11 will hook customize_resume here)
+    if attachment_path is None:
+        existing, _ = client_config.validate_client_resumes(client_key)
+        if not existing:
+            raise FileNotFoundError(f"No valid resume found for client '{client_key}'")
+        attachment_path = existing[0]
+
+    subject, body, _ = compose_outreach_email(
+        recruiter_name=recruiter_name,
+        role=role,
+        job_description=job_description,
+        candidate=candidate,
+    )
+
+    cc_emails = [str(candidate.get("email", "")), client_config.TEAM_LEAD_EMAIL]
+    bcc_emails = [client_config.ADMIN_EMAIL]
+
+    try:
+        message_id = send_email(
+            to_email=recruiter_email,
+            subject=subject,
+            body=body,
+            candidate_name=candidate_name,
+            attachment_path=attachment_path,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+
+        db.append_row(
+            db.HISTORY_FILE,
+            {
+                "recruiter_name": recruiter_name,
+                "recruiter_email": recruiter_email,
+                "role": role,
+                "post_url": post_url,
+                "candidate": candidate_name,
+                "email_sent_status": "sent",
+                "subject": subject,
+                "message_id": message_id,
+                "followup_count": 0,
+                "last_followup_at": "",
+                "replied": 0,
+            },
+        )
+        db.update_rows(
+            db.RECRUITERS_FILE,
+            match={"recruiter_email": recruiter_email},
+            updates={"email_sent_status": "sent"},
+        )
+        print(f"[SENT] {recruiter_email} | Message-ID: {message_id}")
+        return "sent"
+
+    except Exception as exc:
+        print(f"[FAIL] Could not send to {recruiter_email}: {exc}")
+        db.append_row(
+            db.HISTORY_FILE,
+            {
+                "recruiter_name": recruiter_name,
+                "recruiter_email": recruiter_email,
+                "role": role,
+                "post_url": post_url,
+                "candidate": candidate_name,
+                "email_sent_status": "failed",
+                "subject": subject,
+                "message_id": "",
+                "followup_count": 0,
+                "last_followup_at": "",
+                "replied": 0,
+            },
+        )
+        db.update_rows(
+            db.RECRUITERS_FILE,
+            match={"recruiter_email": recruiter_email},
+            updates={"email_sent_status": "failed"},
+        )
+        return "failed"
