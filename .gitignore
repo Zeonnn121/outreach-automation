@@ -1,0 +1,9 @@
+.env
+session.json
+__pycache__/
+*.pyc
+venv/
+.venv/
+scratch/
+*.csv
+analytics_report.html

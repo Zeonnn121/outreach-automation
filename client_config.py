@@ -1,0 +1,2 @@
+CANDIDATE_ROLES = {}
+CLIENTS = {}
