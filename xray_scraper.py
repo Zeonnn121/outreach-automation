@@ -23,7 +23,56 @@ DEFAULT_EXCLUSIONS = [
     "available candidates",
     "c2c consultants available",
 ]
+# --- Filter Configuration ---
 
+NON_US_PATTERNS = [
+    r"\bindia\b", r"\bbangalore\b", r"\bbengaluru\b", r"\bhyderabad\b",
+    r"\bpune\b", r"\bchennai\b", r"\bmumbai\b", r"\bnoida\b", r"\bgurgaon\b",
+    r"\bgurugram\b", r"\bdelhi\b", r"\blpa\b", r"\binr\b", r"\bctc\b",
+    r"\bunited kingdom\b", r"\blondon\b", r"\bmanchester\b", r"\bgbp\b",
+    r"\bcanada\b", r"\btoronto\b", r"\bvancouver\b", r"\bmontreal\b",
+    r"\baustralia\b", r"\bsydney\b", r"\bmelbourne\b",
+    r"\bdubai\b", r"\buae\b", r"\bsingapore\b", r"\bgermany\b", r"\beurope\b",
+]
+
+US_SIGNAL_PATTERNS = [
+    r"\busa\b", r"\bu\.s\.a?\b", r"\bunited states\b", r"\bus\s+remote\b",
+    r"\bremote\s*\(?\s*us\b", r"\bon[\-\s]?site\b", r"\bhybrid\b",
+    r"\bc2c\b", r"\bcorp\s*to\s*corp\b", r"\bw2\b", r"\b1099\b",
+    r"\busc\b", r"\bgc\b", r"\bgreen\s+card\b", r"\bh1b\b", r"\bopt\b",
+    r"\best\b", r"\bcst\b", r"\bmst\b", r"\bpst\b",
+    r"\b(texas|california|new york|new jersey|florida|virginia|illinois|georgia|ohio|washington|massachusetts|north carolina|pennsylvania|arizona|colorado|michigan|minnesota|maryland|utah)\b",
+    r"\b(dallas|austin|houston|chicago|atlanta|seattle|boston|charlotte|phoenix|denver|irving|plano|san jose|san francisco|newark|jersey city|reston|mclean)\b",
+    r",\s*(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)\b",
+]
+
+BENCH_MARKETER_PATTERNS = [
+    r"\bbench\s*sales\b",
+    r"\bhot\s*list\b",
+    r"\bbench\s*list\b",
+    r"\bavailable\s+(for\s+)?c2c\b",
+    r"\bconsultants?\s+available\b",
+    r"\bcandidates?\s+available\b",
+    r"\bmy\s+(bench|consultant|candidate)\b",
+    r"\bwe\s+have\s+.*(consultant|candidate)s?\s+available\b",
+    r"\bshare\s+your\s+(direct\s+client\s+)?requirements?\b",
+    r"\bdaily\s+hotlist\b",
+    r"\blooking\s+for\s+c2c\s+(roles?|projects?|positions?)\s+for\s+my\b",
+]
+
+# Maps common role keywords to required domain signals (prevents e.g. Java matching JavaScript)
+ROLE_DOMAIN_KEYWORDS = {
+    "java": [r"\bjava\b(?!\s*script)", r"\bspring\b", r"\bspring\s*boot\b", r"\bj2ee\b", r"\bhibernate\b", r"\bmaven\b"],
+    "python": [r"\bpython\b", r"\bdjango\b", r"\bflask\b", r"\bfastapi\b"],
+    "react": [r"\breact\b", r"\bnext\.?js\b", r"\bredux\b", r"\btypescript\b"],
+    "angular": [r"\bangular\b", r"\btypescript\b", r"\brxjs\b"],
+    "node": [r"\bnode\.?js\b", r"\bexpress\b", r"\bnestjs\b"],
+    ".net": [r"\.net\b", r"\bc#\b", r"\basp\.net\b", r"\bdotnet\b"],
+    "devops": [r"\bdevops\b", r"\bkubernetes\b", r"\bk8s\b", r"\bterraform\b", r"\bdocker\b", r"\bci/cd\b", r"\bjenkins\b"],
+    "data engineer": [r"\bdata\s+engineer\b", r"\bspark\b", r"\bpyspark\b", r"\bsnowflake\b", r"\bdatabricks\b", r"\bairflow\b", r"\betl\b"],
+    "salesforce": [r"\bsalesforce\b", r"\bapex\b", r"\blwc\b", r"\bsfdc\b"],
+    "qa": [r"\bqa\b", r"\bselenium\b", r"\bplaywright\b", r"\bcypress\b", r"\bautomation\s+test"],
+}
 
 def build_xray_query(
     role: str,
@@ -322,17 +371,37 @@ def scrape_and_save_role(
     days_window: str = "w",
     fetch_full_text: bool = True,
 ) -> List[Dict[str, str]]:
-    """Search, extract recruiter details, and append valid rows to recruiters.csv."""
+    """Search, filter, extract recruiter details, and append valid rows to recruiters.csv."""
     db.init_db()
+    existing_rows = db.read_rows(db.RECRUITERS_FILE)
+    seen_emails = {r.get("recruiter_email", "").strip().lower() for r in existing_rows}
+    seen_urls = {r.get("post_url", "").strip() for r in existing_rows}
+
     raw_posts = search_linkedin_posts(role, num_results=num_results, days_window=days_window)
 
     saved: List[Dict[str, str]] = []
     for idx, post in enumerate(raw_posts, 1):
+        post_url = post.get("post_url", "").strip()
+        if post_url and post_url in seen_urls:
+            continue
+
         record = extract_recruiter_record(post, fetch_full_text=fetch_full_text)
         if not record:
             continue
 
+        email_key = record.get("recruiter_email", "").strip().lower()
+        if not email_key or email_key in seen_emails:
+            continue
+
+        keep, reason = should_keep_post(record.get("job_description", ""), role)
+        if not keep:
+            print(f"[FILTERED:{reason}] Skipped {record['recruiter_email']}")
+            continue
+
         db.append_row(db.RECRUITERS_FILE, record)
+        seen_emails.add(email_key)
+        if post_url:
+            seen_urls.add(post_url)
         saved.append(record)
         print(
             f"[SAVED {len(saved)}/{idx}] {record['recruiter_name']} "
@@ -341,3 +410,54 @@ def scrape_and_save_role(
 
     print(f"[XRAY] Done for '{role}': {len(saved)} recruiter rows saved to {db.RECRUITERS_FILE}.")
     return saved
+
+def is_usa_job(text: str) -> bool:
+    """Return True if the post looks like a US-based role and not an overseas posting."""
+    if not text:
+        return False
+
+    has_non_us = any(re.search(pat, text, flags=re.IGNORECASE) for pat in NON_US_PATTERNS)
+    has_us_signal = any(re.search(pat, text) for pat in US_SIGNAL_PATTERNS[:]) or any(
+        re.search(pat, text, flags=re.IGNORECASE) for pat in US_SIGNAL_PATTERNS[:-1]
+    )
+
+    # Reject explicit non-US posts unless strong US location/visa markers are also present
+    if has_non_us and not has_us_signal:
+        return False
+    return has_us_signal
+
+
+def is_bench_marketer(text: str) -> bool:
+    """Return True if the post is a bench-sales hotlist rather than a hiring requirement."""
+    if not text:
+        return False
+    return any(re.search(pat, text, flags=re.IGNORECASE) for pat in BENCH_MARKETER_PATTERNS)
+
+
+def matches_role_domain(text: str, role: str) -> bool:
+    """Return True if the post text actually matches the target role's tech domain."""
+    if not text or not role:
+        return True
+
+    role_lower = role.lower()
+    for domain_key, patterns in ROLE_DOMAIN_KEYWORDS.items():
+        if domain_key in role_lower:
+            return any(re.search(pat, text, flags=re.IGNORECASE) for pat in patterns)
+
+    # Generic fallback for roles not listed in ROLE_DOMAIN_KEYWORDS
+    stop_words = {"senior", "sr", "junior", "jr", "lead", "developer", "engineer", "consultant", "specialist", "architect"}
+    tokens = [t for t in re.findall(r"[a-zA-Z0-9+#.]+", role_lower) if len(t) >= 2 and t not in stop_words]
+    if not tokens:
+        return True
+    return any(re.search(rf"\b{re.escape(tok)}\b", text, flags=re.IGNORECASE) for tok in tokens)
+
+
+def should_keep_post(job_description: str, role: str) -> tuple[bool, str]:
+    """Run all quality filters on a post. Returns (keep, reason)."""
+    if is_bench_marketer(job_description):
+        return False, "bench_marketer"
+    if not is_usa_job(job_description):
+        return False, "non_us"
+    if not matches_role_domain(job_description, role):
+        return False, "domain_mismatch"
+    return True, "ok"
