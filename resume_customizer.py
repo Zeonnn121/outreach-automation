@@ -6,7 +6,7 @@ import json
 import os
 import requests
 from dotenv import load_dotenv
-
+import time
 load_dotenv()
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -400,3 +400,146 @@ def tailor_resume_sections(
             errors.append(f"{provider}: {exc}")
 
     raise RuntimeError("Resume tailoring failed on all providers -> " + " | ".join(errors))
+
+def _get_paragraph_for_slot(doc: DocxDocument, slot: TextSlot) -> Paragraph:
+    """Resolve a TextSlot back to its exact python-docx Paragraph object."""
+    if slot.kind == "paragraph":
+        return doc.paragraphs[slot.p_index]
+    table = doc.tables[slot.table_index]
+    cell = table.rows[slot.row_index].cells[slot.col_index]
+    return cell.paragraphs[slot.p_index]
+
+
+def _run_style_signature(run) -> tuple:
+    """Return a hashable tuple representing a run's visual styling."""
+    color_rgb = None
+    if run.font.color and run.font.color.rgb:
+        color_rgb = str(run.font.color.rgb)
+    return (
+        run.bold,
+        run.italic,
+        run.underline,
+        run.font.name,
+        run.font.size,
+        color_rgb,
+    )
+
+
+def overwrite_paragraph_preserving_style(paragraph: Paragraph, new_text: str) -> None:
+    """
+    Overwrite a paragraph's text run-by-run while preserving original run formatting
+    (font, size, bold/italic, underline, color) and paragraph styles.
+    """
+    runs = paragraph.runs
+    if not runs:
+        paragraph.add_run(new_text)
+        return
+
+    non_empty = [r for r in runs if r.text]
+    if not non_empty:
+        runs[0].text = new_text
+        for r in runs[1:]:
+            r.text = ""
+        return
+
+    # Case 1: All non-empty runs share the same styling -> put text in the first run
+    signatures = {_run_style_signature(r) for r in non_empty}
+    if len(signatures) == 1:
+        non_empty[0].text = new_text
+        for r in runs:
+            if r is not non_empty[0]:
+                r.text = ""
+        return
+
+    # Case 2: Mixed styling with a "Label: value" prefix (common in skills/project headers)
+    orig_full = "".join(r.text for r in runs)
+    if ":" in orig_full and ":" in new_text:
+        orig_prefix_len = orig_full.index(":") + 1
+        new_prefix, new_rest = new_text.split(":", 1)
+        new_prefix += ":"
+
+        # Find the first run that starts after the colon to preserve body styling
+        cum_len = 0
+        body_run = None
+        for r in non_empty:
+            if cum_len >= orig_prefix_len:
+                body_run = r
+                break
+            cum_len += len(r.text)
+
+        if body_run is not None and body_run is not non_empty[0]:
+            non_empty[0].text = new_prefix
+            body_run.text = new_rest
+            for r in runs:
+                if r not in (non_empty[0], body_run):
+                    r.text = ""
+            return
+
+    # Case 3: General mixed-style runs -> distribute words proportionally across runs
+    orig_lengths = [len(r.text) for r in non_empty]
+    total_orig = sum(orig_lengths) or 1
+    words = new_text.split(" ")
+    total_words = len(words)
+
+    word_cursor = 0
+    for idx, r in enumerate(non_empty):
+        if idx == len(non_empty) - 1:
+            chunk = " ".join(words[word_cursor:])
+        else:
+            share = max(1, round((orig_lengths[idx] / total_orig) * total_words))
+            chunk = " ".join(words[word_cursor : word_cursor + share])
+            word_cursor += share
+            if chunk and word_cursor < total_words:
+                chunk += " "
+        r.text = chunk
+
+    for r in runs:
+        if r not in non_empty:
+            r.text = ""
+
+
+def _clean_consecutive_blank_paragraphs(doc: DocxDocument) -> None:
+    """Remove redundant consecutive blank body paragraphs to keep layout tight."""
+    prev_blank = False
+    for para in list(doc.paragraphs):
+        is_blank = not para.text.strip()
+        if is_blank and prev_blank:
+            parent = para._element.getparent()
+            if parent is not None:
+                parent.remove(para._element)
+        else:
+            prev_blank = is_blank
+
+
+def write_tailored_docx(
+    source_docx: Path,
+    sections: Dict[str, List[TextSlot]],
+    tailored: Dict[str, List[str]],
+    output_path: Optional[Path] = None,
+) -> Path:
+    """Apply tailored text back into a copy of source_docx preserving all styles."""
+    doc = Document(str(source_docx))
+
+    section_mapping = [
+        ("summary", "rewritten_summary"),
+        ("experience", "rewritten_paragraphs"),
+        ("skills", "rewritten_skills"),
+    ]
+
+    for section_key, tailored_key in section_mapping:
+        slots = sections.get(section_key, [])
+        rewrites = tailored.get(tailored_key, [])
+        for slot, new_text in zip(slots, rewrites):
+            if new_text.strip():
+                para = _get_paragraph_for_slot(doc, slot)
+                overwrite_paragraph_preserving_style(para, new_text.strip())
+
+    _clean_consecutive_blank_paragraphs(doc)
+
+    if output_path is None:
+        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+        output_path = SCRATCH_DIR / f"{source_docx.stem}_tailored_{int(time.time())}.docx"
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(output_path))
+    return output_path
