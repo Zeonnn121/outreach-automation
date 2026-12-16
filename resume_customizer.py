@@ -2,7 +2,12 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Dict, List, Optional
+import json
+import os
+import requests
+from dotenv import load_dotenv
 
+load_dotenv()
 from docx import Document
 from docx.document import Document as DocxDocument
 from docx.oxml.table import CT_Tbl
@@ -169,3 +174,229 @@ def parse_resume(resume_path: Path) -> tuple[Path, Dict[str, List[TextSlot]]]:
     docx_path = ensure_docx(resume_path)
     sections = extract_resume_sections(docx_path)
     return docx_path, sections
+
+SYSTEM_PROMPT = (
+    "You are an expert technical resume editor. Rewrite the candidate's existing "
+    "resume content to align naturally with the provided job description.\n\n"
+    "STRICT RULES:\n"
+    "1. REWORD ONLY. Never invent new jobs, companies, degrees, dates, projects, "
+    "metrics, or technologies the candidate does not already have or plausibly use "
+    "in their existing work.\n"
+    "2. Weave relevant job description keywords naturally (2 to 3 times across "
+    "matching project/experience items) while preserving historical context.\n"
+    "3. Keep the EXACT same number of items in every output array as in the input "
+    "arrays, in the exact same order, because each item maps 1-to-1 back to a "
+    "styled paragraph in the original Word document.\n"
+    "4. Keep each rewritten item roughly similar in length to its original text.\n"
+    "5. Return ONLY valid JSON with exact keys: "
+    '"rewritten_summary", "rewritten_paragraphs", "rewritten_skills".'
+)
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _call_gemini(prompt: str, system_prompt: str, expect_json: bool = True) -> str:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip()
+    if not api_key or "YourGeminiApiKey" in api_key:
+        raise ValueError("GEMINI_API_KEY is not configured")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    gen_config: Dict[str, object] = {"temperature": 0.3}
+    if expect_json:
+        gen_config["responseMimeType"] = "application/json"
+
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen_config,
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=(15, 120))
+    if not resp.ok:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+def _call_openai_compatible(
+    url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    system_prompt: str,
+    expect_json: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> str:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    payload: Dict[str, object] = {
+        "model": model,
+        "temperature": 0.3,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if expect_json:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(url, headers=headers, json=payload, timeout=45)
+    resp.raise_for_status()
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _call_groq(prompt: str, system_prompt: str, expect_json: bool = True) -> str:
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+    if not api_key or "yourGroqApiKey" in api_key:
+        raise ValueError("GROQ_API_KEY is not configured")
+
+    return _call_openai_compatible(
+        url="[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+        api_key=api_key,
+        model=model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        expect_json=expect_json,
+    )
+
+
+def _call_openrouter(prompt: str, system_prompt: str, expect_json: bool = True) -> str:
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    model = os.getenv(
+        "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+    ).strip()
+    if not api_key or "yourOpenRouterApiKey" in api_key:
+        raise ValueError("OPENROUTER_API_KEY is not configured")
+
+    return _call_openai_compatible(
+        url="[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)",
+        api_key=api_key,
+        model=model,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        expect_json=expect_json,
+        extra_headers={
+            "HTTP-Referer": "http://localhost",
+            "X-Title": "C2C Outreach Automation",
+        },
+    )
+
+
+def call_llm_with_fallback(
+    prompt: str,
+    system_prompt: str,
+    expect_json: bool = True,
+    provider_order: tuple[str, ...] = ("gemini", "groq", "openrouter"),
+) -> tuple[str, str]:
+    """Try configured LLM providers in order and return (provider_name, raw_response)."""
+    dispatch = {
+        "gemini": _call_gemini,
+        "groq": _call_groq,
+        "openrouter": _call_openrouter,
+    }
+    errors: List[str] = []
+
+    for name in provider_order:
+        fn = dispatch[name]
+        try:
+            text = fn(prompt, system_prompt, expect_json=expect_json)
+            if text and text.strip():
+                return name, text.strip()
+            errors.append(f"{name}: empty response")
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    raise RuntimeError("All LLM providers failed -> " + " | ".join(errors))
+
+
+def _validate_tailored_json(
+    raw_text: str,
+    expected_counts: Dict[str, int],
+) -> Dict[str, List[str]]:
+    parsed = json.loads(_strip_json_fences(raw_text))
+    required_keys = (
+        ("rewritten_summary", "summary"),
+        ("rewritten_paragraphs", "experience"),
+        ("rewritten_skills", "skills"),
+    )
+
+    result: Dict[str, List[str]] = {}
+    for out_key, section_key in required_keys:
+        val = parsed.get(out_key)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError(f"Field '{out_key}' must be a list of strings")
+
+        expected_len = expected_counts[section_key]
+        if len(val) != expected_len:
+            raise ValueError(
+                f"Length mismatch for '{out_key}': expected {expected_len}, got {len(val)}"
+            )
+        result[out_key] = val
+
+    return result
+
+
+def tailor_resume_sections(
+    sections: Dict[str, List[TextSlot]],
+    job_description: str,
+    role: str = "",
+) -> Dict[str, List[str]]:
+    """Call Gemini (falling back to Groq/OpenRouter) and return validated tailored JSON."""
+    payload = {
+        "target_role": role,
+        "job_description": job_description,
+        "resume_sections": {
+            "summary": [s.text for s in sections.get("summary", [])],
+            "experience_paragraphs": [s.text for s in sections.get("experience", [])],
+            "skills": [s.text for s in sections.get("skills", [])],
+        },
+        "expected_output_schema": {
+            "rewritten_summary": f"list of exactly {len(sections.get('summary', []))} strings",
+            "rewritten_paragraphs": f"list of exactly {len(sections.get('experience', []))} strings",
+            "rewritten_skills": f"list of exactly {len(sections.get('skills', []))} strings",
+        },
+    }
+
+    prompt = (
+        "Tailor the resume_sections below to the job_description following all rules.\n\n"
+        + json.dumps(payload, indent=2)
+    )
+
+    expected_counts = {
+        "summary": len(sections.get("summary", [])),
+        "experience": len(sections.get("experience", [])),
+        "skills": len(sections.get("skills", [])),
+    }
+
+    errors: List[str] = []
+    for provider in ("gemini", "groq", "openrouter"):
+        try:
+            used_provider, raw = call_llm_with_fallback(
+                prompt=prompt,
+                system_prompt=SYSTEM_PROMPT,
+                expect_json=True,
+                provider_order=(provider,),
+            )
+            validated = _validate_tailored_json(raw, expected_counts)
+            print(f"[AI] Tailoring succeeded via {used_provider}.")
+            return validated
+        except Exception as exc:
+            print(f"[WARN] Provider '{provider}' failed: {exc}")
+            errors.append(f"{provider}: {exc}")
+
+    raise RuntimeError("Resume tailoring failed on all providers -> " + " | ".join(errors))
