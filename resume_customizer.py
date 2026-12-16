@@ -69,20 +69,105 @@ class TextSlot:
     row_index: Optional[int] = None
     col_index: Optional[int] = None
 
+def _find_soffice() -> Optional[str]:
+    from_path = shutil.which("soffice")
+    if from_path:
+        return from_path
+    for path in (
+        Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+    ):
+        if path.is_file():
+            return str(path)
+    return None
 
-def convert_pdf_to_docx(pdf_path: Path, output_dir: Path = SCRATCH_DIR) -> Path:
-    """Convert a PDF resume to a temporary DOCX inside scratch/ using pdf2docx."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    docx_path = output_dir / f"{pdf_path.stem}_converted_{int(time.time())}.docx"
 
-    converter = Converter(str(pdf_path))
-    try:
-        converter.convert(str(docx_path), start=0, end=None)
-    finally:
-        converter.close()
+def _convert_with_libreoffice(docx_path: Path, pdf_path: Path) -> Path:
+    soffice = _find_soffice()
+    if not soffice:
+        raise RuntimeError("LibreOffice (soffice.exe) not found.")
 
-    return docx_path
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_docx = Path(tmp_dir) / "input.docx"
+        tmp_pdf = Path(tmp_dir) / "input.pdf"
+        shutil.copy2(docx_path, tmp_docx)
 
+        result = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--nologo",
+                "--nofirststartwizard",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                tmp_dir,
+                str(tmp_docx),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0 or not tmp_pdf.is_file() or tmp_pdf.stat().st_size == 0:
+            raise RuntimeError(
+                f"LibreOffice failed (code {result.returncode}): "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+        shutil.copy2(tmp_pdf, pdf_path)
+        return pdf_path
+
+
+def convert_docx_to_pdf(
+    docx_path: Path,
+    pdf_path: Optional[Path] = None,
+    max_retries: int = 2,
+) -> Path:
+    docx_path = Path(docx_path).resolve()
+    if not docx_path.is_file():
+        raise FileNotFoundError(f"DOCX not found: {docx_path}")
+
+    pdf_path = docx_path.with_suffix(".pdf") if pdf_path is None else Path(pdf_path).resolve()
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    preferred = os.getenv("PDF_CONVERTER", "auto").strip().lower()
+    last_error: Optional[Exception] = None
+
+    with word_com_lock():
+        if preferred != "libreoffice":
+            for attempt in range(1, max_retries + 1):
+                co_initialized = False
+                try:
+                    try:
+                        import pythoncom
+                        pythoncom.CoInitialize()
+                        co_initialized = True
+                    except ImportError:
+                        pass
+
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        tmp_docx = Path(tmp_dir) / "input.docx"
+                        tmp_pdf = Path(tmp_dir) / "output.pdf"
+                        shutil.copy2(docx_path, tmp_docx)
+                        docx2pdf_convert(str(tmp_docx), str(tmp_pdf))
+                        if tmp_pdf.is_file() and tmp_pdf.stat().st_size > 0:
+                            shutil.copy2(tmp_pdf, pdf_path)
+                            return pdf_path
+                    raise RuntimeError("docx2pdf completed but output PDF is missing or empty.")
+                except Exception as exc:
+                    last_error = exc
+                    print(f"[WARN] Word COM attempt {attempt}/{max_retries} failed ({exc}).")
+                    kill_hung_word_processes()
+                    time.sleep(1.0)
+                finally:
+                    if co_initialized:
+                        try:
+                            import pythoncom
+                            pythoncom.CoUninitialize()
+                        except Exception:
+                            pass
+
+        return _convert_with_libreoffice(docx_path, pdf_path)
 def ensure_docx(resume_path: Path, scratch_dir: Path = SCRATCH_DIR) -> Path:
     """Return a DOCX path, converting from PDF if needed."""
     resume_path = Path(resume_path)
@@ -96,7 +181,18 @@ def ensure_docx(resume_path: Path, scratch_dir: Path = SCRATCH_DIR) -> Path:
         return convert_pdf_to_docx(resume_path, scratch_dir)
     raise ValueError(f"Unsupported resume format: {suffix} (expected .docx or .pdf)")
 
+def convert_pdf_to_docx(pdf_path: Path, output_dir: Path = SCRATCH_DIR) -> Path:
+    """Convert a PDF resume to a temporary DOCX inside scratch/ using pdf2docx."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    docx_path = output_dir / f"{pdf_path.stem}_converted_{int(time.time())}.docx"
 
+    converter = Converter(str(pdf_path))
+    try:
+        converter.convert(str(docx_path), start=0, end=None)
+    finally:
+        converter.close()
+
+    return docx_path
 def _detect_section_heading(text: str) -> Optional[str]:
     """Return section key ('summary', 'experience', 'skills', 'other') if text is a heading."""
     cleaned = re.sub(r"[:|\-–—•]+$", "", text.strip()).strip()

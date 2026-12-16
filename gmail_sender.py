@@ -13,7 +13,7 @@ from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Iterable, List, Optional
-
+import resume_customizer
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -333,6 +333,149 @@ def send_outreach_for_recruiter(
         if not existing:
             raise FileNotFoundError(f"No valid resume found for client '{client_key}'")
         attachment_path = existing[0]
+
+    subject, body, _ = compose_outreach_email(
+        recruiter_name=recruiter_name,
+        role=role,
+        job_description=job_description,
+        candidate=candidate,
+    )
+
+    cc_emails = [str(candidate.get("email", "")), client_config.TEAM_LEAD_EMAIL]
+    bcc_emails = [client_config.ADMIN_EMAIL]
+
+    try:
+        message_id = send_email(
+            to_email=recruiter_email,
+            subject=subject,
+            body=body,
+            candidate_name=candidate_name,
+            attachment_path=attachment_path,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+
+        db.append_row(
+            db.HISTORY_FILE,
+            {
+                "recruiter_name": recruiter_name,
+                "recruiter_email": recruiter_email,
+                "role": role,
+                "post_url": post_url,
+                "candidate": candidate_name,
+                "email_sent_status": "sent",
+                "subject": subject,
+                "message_id": message_id,
+                "followup_count": 0,
+                "last_followup_at": "",
+                "replied": 0,
+            },
+        )
+        db.update_rows(
+            db.RECRUITERS_FILE,
+            match={"recruiter_email": recruiter_email},
+            updates={"email_sent_status": "sent"},
+        )
+        print(f"[SENT] {recruiter_email} | Message-ID: {message_id}")
+        return "sent"
+
+    except Exception as exc:
+        print(f"[FAIL] Could not send to {recruiter_email}: {exc}")
+        db.append_row(
+            db.HISTORY_FILE,
+            {
+                "recruiter_name": recruiter_name,
+                "recruiter_email": recruiter_email,
+                "role": role,
+                "post_url": post_url,
+                "candidate": candidate_name,
+                "email_sent_status": "failed",
+                "subject": subject,
+                "message_id": "",
+                "followup_count": 0,
+                "last_followup_at": "",
+                "replied": 0,
+            },
+        )
+        db.update_rows(
+            db.RECRUITERS_FILE,
+            match={"recruiter_email": recruiter_email},
+            updates={"email_sent_status": "failed"},
+        )
+        return "failed"
+
+
+def customize_resume(
+    client_key: str,
+    resume_path: Path,
+    job_description: str,
+    role: str = "",
+) -> Path:
+    """
+    Dispatcher that routes resume customization per client.
+    Add client-specific customizer branches here when needed.
+    """
+    # Example for future client-specific customizers:
+    # if client_key == "safi":
+    #     return safi_customizer.customize(resume_path, job_description, role)
+    return resume_customizer.customize_resume(
+        resume_path=resume_path,
+        job_description=job_description,
+        role=role,
+    )
+
+
+def send_outreach_for_recruiter(
+    recruiter_row: dict,
+    client_key: str,
+    attachment_path: Optional[Path] = None,
+    use_customizer: bool = True,
+) -> str:
+    """
+    Customize the candidate's resume for this JD, send the outreach email with
+    de-duplication, and log the result. Returns: 'sent', 'duplicate', or 'failed'.
+    """
+    candidate = client_config.CLIENTS[client_key]
+    candidate_name = str(candidate["name"])
+
+    recruiter_email = str(recruiter_row.get("recruiter_email", "")).strip()
+    recruiter_name = str(recruiter_row.get("recruiter_name", "")).strip()
+    role = str(recruiter_row.get("role", "")).strip() or str(
+        client_config.CANDIDATE_ROLES.get(client_key, {}).get("primary_role", "Developer")
+    )
+    post_url = str(recruiter_row.get("post_url", "")).strip()
+    job_description = str(recruiter_row.get("job_description", "")).strip()
+
+    if not recruiter_email:
+        print("[WARN] Skipping row with empty recruiter_email.")
+        return "failed"
+
+    # De-duplication gate (checked BEFORE calling the LLM to save API quota)
+    if already_contacted(recruiter_email, candidate_name):
+        print(f"[SKIP] Duplicate blocked: {candidate_name} already emailed {recruiter_email}.")
+        return "duplicate"
+
+    # Resolve base resume and tailor it to this recruiter's JD
+    if attachment_path is None:
+        existing, _ = client_config.validate_client_resumes(client_key)
+        if not existing:
+            raise FileNotFoundError(f"No valid resume found for client '{client_key}'")
+        base_resume = existing[0]
+
+        if use_customizer and job_description:
+            try:
+                attachment_path = customize_resume(
+                    client_key=client_key,
+                    resume_path=base_resume,
+                    job_description=job_description,
+                    role=role,
+                )
+                print(f"[CUSTOMIZED] Tailored PDF ready: {attachment_path.name}")
+            except Exception as exc:
+                print(f"[WARN] Resume customization failed ({exc}). Falling back to base resume.")
+                attachment_path = base_resume
+        else:
+            attachment_path = base_resume
 
     subject, body, _ = compose_outreach_email(
         recruiter_name=recruiter_name,
