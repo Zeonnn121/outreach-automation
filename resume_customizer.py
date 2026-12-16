@@ -7,6 +7,9 @@ import os
 import requests
 from dotenv import load_dotenv
 import time
+import subprocess
+from docx2pdf import convert as docx2pdf_convert
+from lock_util import word_com_lock
 load_dotenv()
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -70,7 +73,7 @@ class TextSlot:
 def convert_pdf_to_docx(pdf_path: Path, output_dir: Path = SCRATCH_DIR) -> Path:
     """Convert a PDF resume to a temporary DOCX inside scratch/ using pdf2docx."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    docx_path = output_dir / f"{pdf_path.stem}_converted.docx"
+    docx_path = output_dir / f"{pdf_path.stem}_converted_{int(time.time())}.docx"
 
     converter = Converter(str(pdf_path))
     try:
@@ -79,7 +82,6 @@ def convert_pdf_to_docx(pdf_path: Path, output_dir: Path = SCRATCH_DIR) -> Path:
         converter.close()
 
     return docx_path
-
 
 def ensure_docx(resume_path: Path, scratch_dir: Path = SCRATCH_DIR) -> Path:
     """Return a DOCX path, converting from PDF if needed."""
@@ -543,3 +545,89 @@ def write_tailored_docx(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     return output_path
+
+def kill_hung_word_processes() -> None:
+    """Force-close any hung Microsoft Word COM processes on Windows."""
+    subprocess.run(
+        ["taskkill", "/f", "/im", "winword.exe"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def convert_docx_to_pdf(
+    docx_path: Path,
+    pdf_path: Optional[Path] = None,
+    max_retries: int = 2,
+) -> Path:
+    """Convert a DOCX file to PDF via Word COM under a file mutex with retry + cleanup."""
+    docx_path = Path(docx_path).resolve()
+    if not docx_path.is_file():
+        raise FileNotFoundError(f"DOCX not found for PDF conversion: {docx_path}")
+
+    if pdf_path is None:
+        pdf_path = docx_path.with_suffix(".pdf")
+    else:
+        pdf_path = Path(pdf_path).resolve()
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    last_error: Optional[Exception] = None
+
+    with word_com_lock():
+        for attempt in range(1, max_retries + 1):
+            co_initialized = False
+            try:
+                try:
+                    import pythoncom
+
+                    pythoncom.CoInitialize()
+                    co_initialized = True
+                except ImportError:
+                    pass
+
+                if pdf_path.exists():
+                    pdf_path.unlink(missing_ok=True)
+
+                docx2pdf_convert(str(docx_path), str(pdf_path))
+
+                if pdf_path.is_file() and pdf_path.stat().st_size > 0:
+                    return pdf_path
+                raise RuntimeError("docx2pdf completed but output PDF is missing or empty.")
+
+            except Exception as exc:
+                last_error = exc
+                print(
+                    f"[WARN] PDF conversion attempt {attempt}/{max_retries} failed ({exc}). "
+                    "Cleaning up hung winword.exe..."
+                )
+                kill_hung_word_processes()
+                time.sleep(1.5)
+            finally:
+                if co_initialized:
+                    try:
+                        import pythoncom
+
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+
+    raise RuntimeError(
+        f"Failed to convert {docx_path.name} to PDF after {max_retries} attempts: {last_error}"
+    )
+
+
+def customize_resume(
+    resume_path: Path,
+    job_description: str,
+    role: str = "",
+) -> Path:
+    """End-to-end resume tailoring: parse -> AI rewrite -> styled DOCX -> locked PDF."""
+    docx_path, sections = parse_resume(Path(resume_path))
+    tailored = tailor_resume_sections(
+        sections=sections,
+        job_description=job_description,
+        role=role,
+    )
+    tailored_docx = write_tailored_docx(docx_path, sections, tailored)
+    return convert_docx_to_pdf(tailored_docx)
